@@ -269,9 +269,19 @@ alternative prompts used in the prompt-intervention and short-prompt analyses.
 
 The code in this repository is released under the [MIT License](LICENSE). The license covers the
 code only. It does not cover the models and datasets below, which are not redistributed here and
-remain under their own licenses and terms of use. The files under `data/` (frozen splits and pools,
-Phase 0 questions) contain identifiers, labels and text derived from these datasets and follow the
-terms of their sources.
+remain under their own licenses and terms of use. No images are included. The files under `data/`
+contain identifiers, labels and text derived from these datasets and keep the terms of their sources:
+
+- `data/splits/samedist_{A,B}.json` include COCO 2017 captions, and `data/splits/coco_pool.json`
+  includes COCO image ids and supercategory names. The COCO annotations belong to the COCO Consortium and
+  are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+  ([COCO terms of use](https://cocodataset.org/#termsofuse)).
+- `data/phase0/` includes Open Images class names and human-verified labels. The Open Images
+  annotations are licensed by Google LLC under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/);
+  the images are listed as CC BY 2.0
+  ([Open Images licenses](https://storage.googleapis.com/openimages/web/factsfigures_v7.html)).
+- `data/splits/split_{A,B}.json` and `general_order.jsonl` hold only NoCaps and LLaVA-665K image ids
+  and reference indices.
 
 | Component | Used for | Source |
 |---|---|---|
