@@ -287,5 +287,6 @@ terms of their sources.
 | pycocoevalcap (CIDEr-D, SPICE; Java) | caption metrics | [pycocoevalcap](https://github.com/salaniz/pycocoevalcap) |
 | spaCy `en_core_web_sm` | mention matching | [spaCy](https://spacy.io) |
 
-© 2026 Minho Chung, Yoorhim Cho, Kaustav Chanda and Injoh Tanwani. This project was carried out as a
-course project for CSE 576 at Arizona State University (Fall 2026).
+© 2026 Minho Chung, Yoorhim Cho, Kaustav Chanda, Injoh Tanwani\
+Developed as a course project for CSE 576: Topics in NLP, Fall 2026, at Arizona State University.\
+Course instructor: Dr. Vivek Gupta.
