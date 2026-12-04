@@ -252,11 +252,37 @@ python scripts/phase0_report.py --d0-prefix G4_d0 --d0 outputs/phase0_g4/G4_d0_s
 python scripts/p4_memory_check.py G4_Paired_d4_s0 G4_Paired_d4_s1 G4_d0_s0   # caption exact match of the exposed images
 ```
 
+### 9. Split B confirmation (gate G3)
+
+Paired and Caption at d ∈ {1, 4}, two seeds each, on split B. Run ids carry no split name, so use a
+separate clone: otherwise `G3` outputs and split-A outputs share the same `outputs/` directory.
+
+```bash
+python scripts/build_g1.py --split B --gate G3 --M 130000 --n-exp 1000 --conditions Caption Paired \
+    --doses 1 4 --slots 0 1 --link-nocaps
+for f in outputs/runs/G3/*.json; do RUN_SPECS=$f bash scripts/run_train.sh; done
+SPLIT=data/splits/split_B.json RUN_IDS="G3_Paired_d1_s0 G3_Paired_d1_s1 G3_Caption_d1_s0 G3_Caption_d1_s1 \
+    G3_Paired_d4_s0 G3_Paired_d4_s1 G3_Caption_d4_s0 G3_Caption_d4_s1" bash scripts/run_gen_job.sh
+# the d=0 adapters are shared by both splits; evaluate them on split B for the split-B baseline and margins
+python scripts/run_g0_eval.py --split data/splits/split_B.json \
+    --run G0_d0_s0=$CONTAM_CKPT_DIR/G0_d0_s0/adapter ... --run G0_d0_s4=$CONTAM_CKPT_DIR/G0_d0_s4/adapter
+```
+
+Then compute the split-B metrics and the dose summary as in sections 4 and 5, with
+`SPLIT=data/splits/split_B.json`.
+
 ## Checkpoints and results
 
-The trained LoRA adapters (`ckpt/<run_id>/`), the per-image score files and the reports are on the
-Hugging Face Hub at [`yoorhim/26f-CSE576`](https://huggingface.co/yoorhim/26f-CSE576), with sha256
-lists for every upload.
+Results are on the Hugging Face Hub at [`yoorhim/26f-CSE576`](https://huggingface.co/yoorhim/26f-CSE576),
+with sha256 lists for every upload:
+
+- LoRA adapters (`ckpt/<run_id>/`): the 32 split-A captioning runs, the 5 extra seeds, the 8 COCO
+  image-study runs and the 9 G4 runs;
+- per-image score files and reports for every run, including split B (`outputs/g3/`), the yes/no
+  probes (`outputs/phase0/`, `outputs/phase0_g4/`), the COCO Leak (`outputs/coco_eval/`) and the
+  detectors (`outputs/detectors/`).
+
+The 8 split-B adapters are not on the Hub; ask the authors.
 
 ## Configuration
 
