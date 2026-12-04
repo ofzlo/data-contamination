@@ -12,7 +12,7 @@ The training data file, seed slot and train seed are untouched. So a G4 run diff
 run only in the vision LoRA. ``--ckpt-dir`` checks each data file's sha256 against the base run's
 manifest (the existing adapters).
 
-Default cells (phase4_plan.md):
+Default cells (the P4 analysis plan):
 * ``G4_d0_s0..s4``;
 * ``G4_Paired_d4_s0, s1``;
 * ``G4_Paired_d64_s0``;
