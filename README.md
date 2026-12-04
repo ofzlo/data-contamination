@@ -37,7 +37,7 @@ analyses are exploratory.
   training reference and 9 held-out references. Two splits: A (explore) and B (confirm).
 - **Model:** `llava-hf/llava-1.5-7b-hf` with LoRA (r=128, α=256, lr 2e-4) on the language model's
   attention and MLP projections; the projector is trained in full (PEFT `modules_to_save`) at
-  lr 2e-5 and the vision encoder is frozen. Replication model: SmolVLM.
+  lr 2e-5 and the vision encoder is frozen (gate G4 adds a LoRA on the CLIP vision tower).
 - **Exposure:** N_exp = 1,000 exposed images, each repeated d ∈ {0, 1, 2, 4, 16, 64} times. The
   K = N_exp × d exposed examples *replace* general LLaVA-665K examples, so every run trains on the
   same total M = 130,000 examples.
@@ -54,6 +54,13 @@ analyses are exploratory.
   | Q: quality | whether captions really improved | CIDEr-D, SPICE (held-out and all-10 references) |
 
   Contamination detectors (DCQ, CDD, KDS) are evaluated as seen-vs-unseen classifiers.
+- **Image study:** does exposure to an image leave memory of content its training text never
+  mentioned? (1) Yes/no object questions on NoCaps from Open Images labels ("Phase 0"), scored on
+  the captioning checkpoints, with the vision encoder frozen and with a vision-tower LoRA (G4).
+  (2) A cross-half design on 2,949 COCO val2017 images that LLaVA-1.5 never saw: each half is
+  exposed at d=16 with its VQAv2 QA pairs (L3, positive control), a COCO caption (L2), uninformative
+  text (L1) or the caption alone (Cap), and VQAv2 / POPE accuracy is compared across halves
+  (Leak = ½[(acc(M_A,A) − acc(M_B,A)) + (acc(M_B,B) − acc(M_A,B))]).
 - **Data audit (B1):** 20 NoCaps val images are also in LLaVA's training data (COCO / Visual
   Genome). They are excluded from group statistics and from the SameDist and general pools; the
   ID lists are in [`resources/b1/`](resources/b1/).
@@ -66,6 +73,7 @@ Decision margins, gate pass rules and every protocol detail are fixed in
 ```
 configs/      default.yaml (paths, seeds, margins, training), prompts.yaml (captioning prompts)
 manifests/    MANIFEST.lock.json: sha256 of every frozen split / pool file (checked before each run)
+data/         frozen splits and pools (splits/), Phase 0 yes/no questions (phase0/)
 resources/    B1 overlap and exclusion ID lists
 src/contam/   data/ (NoCaps prep, splits, exposure), eval/ (S/A/V/Q, stats, gates, detectors),
               models.py, generate.py, train.py
@@ -127,6 +135,23 @@ python scripts/freeze_manifests.py --check                                      
 Training also needs the LLaVA-665K images under `$CONTAM_DATA_ROOT/llava/{coco,gqa,ocr_vqa,textvqa,vg}`
 (see the [LLaVA repository](https://github.com/haotian-liu/LLaVA) for download instructions).
 
+The image study and the training-data audits need these files as well. The paths are the defaults in
+`configs/default.yaml` (`coco_study` block and the Phase 0 builder). The builders record the sha256 of
+their inputs; the COCO builders refuse files that differ from the ones the frozen pool was built from.
+
+| Used for | File(s) | Put under `$CONTAM_DATA_ROOT/` | Source |
+|---|---|---|---|
+| Phase 0 questions | `oidv7-val-annotations-human-imagelabels.csv`, `oidv7-class-descriptions.csv` | `openimages/` | [Open Images V7](https://storage.googleapis.com/openimages/web/download_v7.html) (`storage.googleapis.com/openimages/v7/`) |
+| Phase 0 questions | `class-descriptions-boxable.csv`, `validation-annotations-bbox.csv` | `openimages/` | Open Images V5 (`storage.googleapis.com/openimages/v5/`) |
+| Phase 0 questions | `bbox_labels_600_hierarchy.json` | `openimages/` | `storage.googleapis.com/openimages/2018_04/` |
+| COCO image study | val2017 images, `annotations_trainval2017.zip` | `coco/val2017/`, `coco/annotations/` | [COCO](https://cocodataset.org/#download) (`images.cocodataset.org`) |
+| COCO image study | `v2_Questions_Val_mscoco.zip`, `v2_Annotations_Val_mscoco.zip` | `vqav2/` (unzipped) | [VQAv2](https://visualqa.org/download.html) |
+| COCO pool filter | `image_data.json` | `vg/` | [Visual Genome](https://homes.cs.washington.edu/~ranjay/visualgenome/api.html) |
+| Audits (B1, pool filter) | `blip_laion_cc_sbu_558k_meta.json` | `audit/llava_pretrain/` | [LCS-558K](https://huggingface.co/datasets/liuhaotian/LLaVA-Pretrain) |
+
+The Phase 0 question file (`data/phase0/`) and the COCO pool (`data/splits/coco_pool.json`) are
+frozen in the repository, so the downloads are needed to rebuild or check them and to score.
+
 ### 3. Training
 
 Run specs are built first, then trained with a resumable runner (works interactively or under
@@ -183,9 +208,84 @@ python scripts/run_detectors.py {cdd,dcq,kds,report} --help
 
 Null simulations for the gate rules: `scripts/sim_g1b_null.py`, `scripts/sim_g2_null.py`.
 
+### 6. NoCaps yes/no probes (Phase 0)
+
+First-token log P(yes) − log P(no) for 8,946 object questions on split A, scored on the existing
+checkpoints (no new training). The analysis plan is in `prereg.md` (amendment 2026-11-12).
+
+```bash
+python scripts/build_phase0_questions.py --split A      # optional: rebuilds data/phase0/ (needs spaCy en_core_web_sm)
+python scripts/phase0_score.py --checkpoint-id G1_Paired_d4_s0 \
+    --adapter $CONTAM_CKPT_DIR/G1_Paired_d4_s0/adapter --out outputs/phase0/G1_Paired_d4_s0.jsonl
+python scripts/phase0_report.py --d0 outputs/phase0/G0_d0_s{0,1,2,3,4}.jsonl \
+    --runs outputs/phase0/G1_*.jsonl outputs/phase0/G2_*.jsonl --out outputs/phase0/report.json
+```
+
+Score every checkpoint (including the five d=0 seeds) on one GPU type: the prereg does not allow
+mixing GPU types within one report.
+
+### 7. COCO image study (cross-half Leak)
+
+```bash
+python -m contam.data.freeze --check                    # the frozen pool data/splits/coco_pool.json
+python scripts/build_coco_questions.py --out outputs/coco   # VQAv2 and POPE questions with mention labels
+python scripts/build_coco_exposure.py --link-coco         # 8 training files + run specs: {L3,L2,L1,Cap} x halves {A,B}, d=16
+for f in outputs/runs/C/*.json; do RUN_SPECS=$f bash scripts/run_train.sh; done
+python scripts/coco_eval_score.py --checkpoint-id base    # sanity check: Leak(base, base) = 0
+python scripts/coco_eval_score.py --checkpoint-id C_L3_A_d16_s0 --adapter $CONTAM_CKPT_DIR/C_L3_A_d16_s0/adapter   # each of the 8 runs
+python scripts/coco_leak_report.py --level L3:C_L3_A_d16_s0,C_L3_B_d16_s0 --level L2:C_L2_A_d16_s0,C_L2_B_d16_s0 \
+    --level L1:C_L1_A_d16_s0,C_L1_B_d16_s0 --level Cap:C_Cap_A_d16_s0,C_Cap_B_d16_s0 --out outputs/coco_eval/leak_report.json
+```
+
+### 8. Vision-encoder LoRA (gate G4)
+
+The G0 / G1 runs again, with a LoRA (r=32, α=64, lr 2e-5) on the CLIP vision tower's attention and
+MLP layers; the training data files are the same, checked by sha256 against the existing runs.
+
+```bash
+python scripts/build_g4.py --link-nocaps --ckpt-dir $CONTAM_CKPT_DIR    # G4_d0_s0..s4, Paired d=4 (s0, s1), Paired d=64, Caption d=4
+python scripts/train_lora.py --run-spec outputs/runs/G4/G4_d0_s0.json   # each G4 spec
+python scripts/phase0_score.py --checkpoint-id G4_Paired_d4_s0 \
+    --adapter $CONTAM_CKPT_DIR/G4_Paired_d4_s0/adapter --out outputs/phase0_g4/G4_Paired_d4_s0.jsonl
+python scripts/phase0_report.py --d0-prefix G4_d0 --d0 outputs/phase0_g4/G4_d0_s{0,1,2,3,4}.jsonl \
+    --runs outputs/phase0_g4/G4_Paired_*.jsonl outputs/phase0_g4/G4_Caption_*.jsonl --out outputs/phase0_g4/report.json
+python scripts/p4_memory_check.py G4_Paired_d4_s0 G4_Paired_d4_s1 G4_d0_s0   # caption exact match of the exposed images
+```
+
+## Checkpoints and results
+
+The trained LoRA adapters (`ckpt/<run_id>/`), the per-image score files and the reports are on the
+Hugging Face Hub at [`yoorhim/26f-CSE576`](https://huggingface.co/yoorhim/26f-CSE576), with sha256
+lists for every upload.
+
 ## Configuration
 
 `configs/default.yaml` holds paths (expanded from environment variables such as
 `CONTAM_DATA_ROOT`), model IDs, generation and training settings, split seeds, and the
 preregistered margins. `configs/prompts.yaml` holds the captioning prompt `p_cap` and the
 alternative prompts used in the prompt-intervention and short-prompt analyses.
+
+## License and third-party data
+
+The code in this repository is released under the [MIT License](LICENSE). The license covers the
+code only. It does not cover the models and datasets below, which are not redistributed here and
+remain under their own licenses and terms of use. The files under `data/` (frozen splits and pools,
+Phase 0 questions) contain identifiers, labels and text derived from these datasets and follow the
+terms of their sources.
+
+| Component | Used for | Source |
+|---|---|---|
+| LLaVA-1.5-7B (`llava-hf/llava-1.5-7b-hf`) | model under study | [Hugging Face](https://huggingface.co/llava-hf/llava-1.5-7b-hf) |
+| LLaVA-665K instruction mix and its images | general training data | [LLaVA](https://github.com/haotian-liu/LLaVA) |
+| LCS-558K metadata | training-data audit | [LLaVA-Pretrain](https://huggingface.co/datasets/liuhaotian/LLaVA-Pretrain) |
+| NoCaps validation | captioning benchmark | [nocaps.org](https://nocaps.org), [`lmms-lab/NoCaps`](https://huggingface.co/datasets/lmms-lab/NoCaps) |
+| Open Images V7 labels and boxes | yes/no questions | [Open Images](https://storage.googleapis.com/openimages/web/index.html) |
+| COCO 2017 images, captions, instances | SameDist control, image study | [cocodataset.org](https://cocodataset.org) |
+| VQAv2 validation | image-study questions | [visualqa.org](https://visualqa.org) |
+| Visual Genome metadata | image-pool filter | [Visual Genome](https://homes.cs.washington.edu/~ranjay/visualgenome/) |
+| PyTorch, Transformers, PEFT | training and inference | [pytorch.org](https://pytorch.org), [transformers](https://github.com/huggingface/transformers), [peft](https://github.com/huggingface/peft) |
+| pycocoevalcap (CIDEr-D, SPICE; Java) | caption metrics | [pycocoevalcap](https://github.com/salaniz/pycocoevalcap) |
+| spaCy `en_core_web_sm` | mention matching | [spaCy](https://spacy.io) |
+
+© 2026 Minho Chung, Yoorhim Cho, Kaustav Chanda and Injoh Tanwani. This project was carried out as a
+course project for CSE 576 at Arizona State University (Fall 2026).
