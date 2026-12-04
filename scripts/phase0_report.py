@@ -52,6 +52,7 @@ def main(argv=None) -> None:
     ap.add_argument("--d0", nargs="+", required=True, help="the five d=0 seeds' score files")
     ap.add_argument("--runs", nargs="*", default=[])
     ap.add_argument("--primary", default=yesno.PREREG_PRIMARY)
+    ap.add_argument("--d0-prefix", default="G0_d0", help="checkpoint-id prefix of the five d=0 seeds (G4_d0 for P4)")
     ap.add_argument("--n-boot", type=int, default=yesno.PREREG_N_BOOT)
     ap.add_argument("--boot-seed", type=int, default=yesno.PREREG_BOOT_SEED)
     ap.add_argument("--ci", type=float, default=0.95)
@@ -63,8 +64,8 @@ def main(argv=None) -> None:
     d0 = _load(args.d0, all_questions, qsha)
     runs = _load(args.runs, all_questions, qsha)
     questions = yesno.analysis_questions(all_questions, exclude_body_parts=args.exclude_body_parts)
-    if sorted(d0) != [f"G0_d0_s{k}" for k in range(5)]:
-        raise SystemExit(f"--d0 must be G0_d0_s0..s4, got {sorted(d0)}")
+    if sorted(d0) != [f"{args.d0_prefix}_s{k}" for k in range(5)]:
+        raise SystemExit(f"--d0 must be {args.d0_prefix}_s0..s4, got {sorted(d0)}")
     if set(d0) & set(runs):
         raise SystemExit(f"in both --d0 and --runs: {sorted(set(d0) & set(runs))}")
     allp = [v[1] for v in list(d0.values()) + list(runs.values())]

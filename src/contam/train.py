@@ -3,6 +3,9 @@
 Recipe (``training`` in configs/default.yaml; LLaVA-1.5 LoRA finetune defaults): LoRA (r 128,
 alpha 256, dropout 0.05) on the language model's q/k/v/o/gate/up/down projections only; the vision
 tower is frozen; the projector is trained in full (PEFT ``modules_to_save``) at ``projector_lr``.
+P4 exception: a run spec with a ``vision_lora`` block (``check_vision_lora``) also puts LoRA on the
+CLIP vision tower's attention / MLP projections, with its own rank, alpha and learning rate; that
+block then enters the config hash.
 AdamW (wd 0), cosine schedule with 3% warmup, 1 epoch, global batch 128 by gradient accumulation,
 max 2048 tokens. Trainable weights are fp32 masters; on GPU the forward runs in ``models.dtype``
 (bf16) under autocast, with gradient checkpointing. The training seed (``training.seeds[slot]``)
@@ -338,8 +341,33 @@ def micro_loss(logits, labels, normalization: str, step_examples: int, step_toke
 # ----------------------------------------------------------------------------- model
 
 
-def build_model(model_id: str, tcfg: dict, dtype: str, seed: int, device: str):
-    """(PEFT model, processor) with fresh LoRA (init from ``seed``) and a trainable projector copy."""
+VISION_LORA_KEYS = ("r", "alpha", "target_modules", "lr")
+
+
+def check_vision_lora(vision: dict | None) -> dict | None:
+    """Validate a run spec's ``vision_lora`` block (P4: LoRA on the CLIP vision tower as well).
+    ``None`` keeps the default recipe (vision tower frozen)."""
+    if vision is None:
+        return None
+    if set(vision) != set(VISION_LORA_KEYS):
+        raise ValueError(f"vision_lora must have exactly the keys {VISION_LORA_KEYS}, got {sorted(vision)}")
+    if int(vision["r"]) < 1 or float(vision["lr"]) <= 0 or not vision["target_modules"]:
+        raise ValueError(f"bad vision_lora {vision}")
+    return {"r": int(vision["r"]), "alpha": int(vision["alpha"]), "target_modules": list(vision["target_modules"]), "lr": float(vision["lr"])}
+
+
+def vision_lora_key(vision: dict) -> str:
+    """Module-name pattern of the CLIP encoder's targets (``...encoder.layers.N.self_attn.q_proj`` /
+    ``...mlp.fc1``). The language model's layers are ``model.layers.N``, so the two never overlap."""
+    return rf"encoder\.layers\.\d+\.(?:self_attn|mlp)\.(?:{'|'.join(vision['target_modules'])})"
+
+
+def build_model(model_id: str, tcfg: dict, dtype: str, seed: int, device: str, vision: dict | None = None):
+    """(PEFT model, processor) with fresh LoRA (init from ``seed``) and a trainable projector copy.
+
+    ``vision`` (a checked ``vision_lora`` block) also puts LoRA on the CLIP vision tower, with its own
+    rank and alpha (PEFT ``rank_pattern`` / ``alpha_pattern``). Without it, the vision tower stays
+    frozen, exactly as before."""
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForVision2Seq, AutoProcessor
@@ -348,9 +376,15 @@ def build_model(model_id: str, tcfg: dict, dtype: str, seed: int, device: str):
     model = AutoModelForVision2Seq.from_pretrained(model_id, torch_dtype=getattr(torch, dtype)).to(device)
     configure_processor(processor, model.config)
     targets = "|".join(tcfg["lora_target_modules"])
+    lm_modules = rf".*language_model.*\.({targets})"
+    extra = {}
+    if vision:
+        key = vision_lora_key(vision)
+        lm_modules = rf"(?:{lm_modules})|(?:.*vision_tower.*\.{key})"
+        extra = {"rank_pattern": {key: vision["r"]}, "alpha_pattern": {key: vision["alpha"]}}
     lcfg = LoraConfig(
         r=tcfg["lora_r"], lora_alpha=tcfg["lora_alpha"], lora_dropout=tcfg["lora_dropout"], bias="none",
-        target_modules=rf".*language_model.*\.({targets})", modules_to_save=[tcfg["projector_module"]],
+        target_modules=lm_modules, modules_to_save=[tcfg["projector_module"]], **extra,
     )
     torch.manual_seed(seed)
     pm = get_peft_model(model, lcfg)
@@ -360,9 +394,13 @@ def build_model(model_id: str, tcfg: dict, dtype: str, seed: int, device: str):
     if tcfg["gradient_checkpointing"]:
         pm.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     pm.config.use_cache = False
-    bad = [n for n, p in pm.named_parameters() if p.requires_grad and "vision_tower" in n]
-    if bad:
-        raise RuntimeError(f"vision tower parameters are trainable: {bad[:3]}")
+    vis = [n for n, p in pm.named_parameters() if p.requires_grad and "vision_tower" in n]
+    if not vision and vis:
+        raise RuntimeError(f"vision tower parameters are trainable: {vis[:3]}")
+    if vision:
+        bad = [n for n in vis if "lora_" not in n]
+        if bad or not vis:
+            raise RuntimeError(f"vision LoRA: expected only vision-tower LoRA weights to train, got {len(vis)} trainable ({bad[:3]})")
     return pm, processor
 
 
@@ -370,16 +408,21 @@ def trainable(pm) -> dict:
     return {n: p for n, p in pm.named_parameters() if p.requires_grad}
 
 
-def make_optimizer(pm, tcfg: dict, total_steps: int):
+def make_optimizer(pm, tcfg: dict, total_steps: int, vision: dict | None = None):
     import torch
     from transformers import get_scheduler
 
     params = trainable(pm)
     proj = [p for n, p in params.items() if "modules_to_save" in n]
-    lora = [p for n, p in params.items() if "modules_to_save" not in n]
+    lora = [p for n, p in params.items() if "modules_to_save" not in n and "vision_tower" not in n]
+    vis = [p for n, p in params.items() if "modules_to_save" not in n and "vision_tower" in n]
     if not proj or not lora or not all("lora_" in n for n, p in params.items() if "modules_to_save" not in n):
         raise RuntimeError("unexpected trainable parameters (expected LoRA weights + the projector copy)")
+    if bool(vis) != bool(vision):
+        raise RuntimeError(f"vision LoRA parameters ({len(vis)}) do not match the run spec (vision_lora {'set' if vision else 'absent'})")
     groups = [{"params": lora, "lr": tcfg["lr"], "name": "lora"}, {"params": proj, "lr": tcfg["projector_lr"], "name": "projector"}]
+    if vision:
+        groups.append({"params": vis, "lr": vision["lr"], "name": "vision_lora"})
     opt = torch.optim.AdamW(groups, betas=tuple(tcfg["adam_betas"]), eps=tcfg["adam_eps"], weight_decay=tcfg["weight_decay"])
     warmup = math.ceil(tcfg["warmup_ratio"] * total_steps)
     sched = get_scheduler(tcfg["lr_scheduler"], opt, num_warmup_steps=warmup, num_training_steps=total_steps)
@@ -749,6 +792,7 @@ def _train(cfg, data_path, out_dir, seed_slot, run_id, run_spec, run_spec_path, 
     ckpt_root = out / "checkpoints"
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     model_id = (run_spec or {}).get("model") or cfg["models"]["main"]
+    vision = check_vision_lora((run_spec or {}).get("vision_lora"))  # P4; None = vision tower frozen (default recipe)
     dtype = cfg["models"]["dtype"]
     seed = int(tcfg["seeds"][seed_slot])
     if run_spec and run_spec.get("train_seed") is not None and int(run_spec["train_seed"]) != seed:
@@ -797,6 +841,8 @@ def _train(cfg, data_path, out_dir, seed_slot, run_id, run_spec, run_spec_path, 
     hashed = {"format_version": FORMAT_VERSION, "model": model_id, "dtype": dtype, "end_token": cfg["models"]["end_token"], "training": semantic, "seed": seed,
               "data_sha256": data_sha, "max_examples": max_examples, "n_examples": len(examples), "n_missing_images_dropped": len(missing),
               "dropped_sha": content_hash(sorted(missing)), "provenance": provenance, "env": env}
+    if vision:  # only then, so the default recipe's config hash is unchanged
+        hashed["vision_lora"] = vision
     config_hash = content_hash(hashed)
 
     done = out / "DONE"
@@ -821,8 +867,8 @@ def _train(cfg, data_path, out_dir, seed_slot, run_id, run_spec, run_spec_path, 
     # examples / supervised tokens of the optimizer step each micro-batch belongs to
     step_ex = [sum(len(batches[k]) for k in range(s, min(s + accum, len(batches)))) for s in range(0, len(batches), accum)]
     step_sup = [sum(supervised[i] for k in range(s, min(s + accum, len(batches))) for i in batches[k]) for s in range(0, len(batches), accum)]
-    pm, _ = build_model(model_id, tcfg, dtype, seed, device)
-    opt, sched, warmup = make_optimizer(pm, tcfg, total_steps)
+    pm, _ = build_model(model_id, tcfg, dtype, seed, device, vision)
+    opt, sched, warmup = make_optimizer(pm, tcfg, total_steps, vision)
 
     for stale in ckpt_root.glob(".tmp-*") if ckpt_root.is_dir() else []:
         shutil.rmtree(stale, ignore_errors=True)  # a save killed before its rename
